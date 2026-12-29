@@ -19,5 +19,6 @@ runTuningTests()
 runDriverLockTests()
 runScrollDirectionTests()
 runMomentumPhaseTests()
+runDriverThreadTests()
 
 exit(TestRunner.summarize())

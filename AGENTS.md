@@ -2,7 +2,7 @@
 
 ## Running kneepad
 
-The app is the product: `scripts/build-app.sh` builds `build/Kneepad.app`, and the pad works while it runs in the foreground. Direct users, docs and new features to the app.
+The app is the product: `scripts/build-app.sh` builds `build/Kneepad.app`, and the pad works while it runs. It is a menu bar app: closing its windows does not stop the driver, and quitting does. Direct users, docs and new features to the app.
 
 `touchd` and its LaunchAgent scripts (`scripts/install-agent.sh`, `scripts/uninstall-agent.sh`) are legacy. Leave them working, but keep them out of docs and put new behavior in the app or the shared `TouchDriver` library instead.
 

@@ -70,7 +70,7 @@ public final class ScrollSynthesizer {
 
     public var configuration: Configuration
 
-    private var momentumTimer: DispatchSourceTimer?
+    private var momentumTimer: Timer?
     private var momentumVelocity = Point(x: 0, y: 0)   // px/s
     /// Sub-pixel remainder, so slow scrolling doesn't get truncated to nothing.
     private var residual = Point(x: 0, y: 0)
@@ -135,7 +135,7 @@ public final class ScrollSynthesizer {
     /// consistently scroll what is under the cursor".
     public func cancelMomentum(fingersLanded: Bool) {
         let wasCoasting = momentumTimer != nil
-        momentumTimer?.cancel()
+        momentumTimer?.invalidate()
         momentumTimer = nil
         momentumVelocity = Point(x: 0, y: 0)
         guard wasCoasting else { return }
@@ -181,11 +181,13 @@ public final class ScrollSynthesizer {
         post(delta: Point(x: 0, y: 0), phase: nil, momentum: .begin)
 
         let interval = 1.0 / configuration.momentumHz
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in self?.stepMomentum(interval) }
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.stepMomentum(interval)
+        }
+        // The caller's run loop, so a glide stays on the thread that started it
+        // and never has to be synchronised with the frames that cancel it.
+        RunLoop.current.add(timer, forMode: .common)
         momentumTimer = timer
-        timer.resume()
     }
 
     private func stepMomentum(_ dt: Double) {

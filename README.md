@@ -59,7 +59,14 @@ The app saves your values in `~/Library/Application Support/kneepad/tuning.json`
 
 ## Install
 
-The pad works only while the app is open. When you quit the app, the pad goes back to its normal mouse mode.
+Kneepad runs in the menu bar. The pad works while the app is running, even with its windows closed. When you quit the app, the pad goes back to its normal mouse mode.
+
+The menu bar item shows the status of the pad. Its menu has these items:
+
+- **Pause** puts the pad in mouse mode until you click Resume.
+- **Tuning…** opens the tuning window. You can also open the app again to show this window.
+- **Permissions…** opens the setup window.
+- **Open at Login** starts Kneepad when you log in. Turn this on in the copy that you keep in `/Applications`.
 
 ### Download
 
@@ -69,16 +76,16 @@ The download is not notarized by Apple, so macOS blocks it the first time you op
 2. Double-click the `.zip` file to unzip it. Move `Kneepad.app` to `/Applications`.
 3. Open Kneepad. macOS shows a message that it cannot verify the app. Click Done.
 4. Open System Settings > Privacy & Security. Scroll down to Security. Next to the message that Kneepad was blocked, click Open Anyway. Then enter your password and click Open Anyway again.
-5. In System Settings > Privacy & Security > Input Monitoring, allow Kneepad. Then quit the app and open it again.
-6. In System Settings > Privacy & Security > Accessibility, allow Kneepad.
+5. In the setup window, click Allow for Input Monitoring and for Accessibility. Turn on Kneepad in System Settings for each one.
+6. Click Relaunch Kneepad. Input Monitoring starts to work only after a relaunch.
 
 ### Build from source
 
 1. Optional: run `./scripts/create-signing-identity.sh` one time. It creates a local signing identity, so that macOS keeps its permissions for kneepad after each rebuild. If you skip this step, macOS asks for the permissions again after every build.
 2. Run `./scripts/build-app.sh`. The script builds `build/Kneepad.app`.
 3. Run `open build/Kneepad.app`.
-4. In System Settings > Privacy & Security > Input Monitoring, allow Kneepad. Then quit the app and open it again.
-5. In System Settings > Privacy & Security > Accessibility, allow Kneepad.
+4. In the setup window, click Allow for Input Monitoring and for Accessibility. Turn on Kneepad in System Settings for each one.
+5. Click Relaunch Kneepad. Input Monitoring starts to work only after a relaunch.
 
 If you move the app to `/Applications`, give the permissions to that copy. macOS gives permissions to one copy of an app, not to all copies.
 

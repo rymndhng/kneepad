@@ -1,6 +1,8 @@
 import Foundation
 import HIDCore
+import IOKit
 import TouchEvents
+import os
 
 // The driver loop, as a library.
 //
@@ -8,7 +10,11 @@ import TouchEvents
 // could only talk to it through a file on disk and a separate process the user
 // had to remember to start. It is a library now so both front ends run the
 // same code: the `touchd` command for a headless LaunchAgent, and the tuning
-// app, which runs one of these for as long as its window is open.
+// app, which runs one of these for as long as it is open.
+//
+// A driver belongs to the thread that calls `start()`: everything it schedules
+// goes on that thread's run loop, and only `motion` may be read from another.
+// `touchd` uses the main thread; the app goes through `ThreadedDriver`.
 //
 // Nothing here prints or exits. Callers decide what to do with `onLog` and
 // with a thrown error, because a terminal wants stdout and an app wants a
@@ -16,6 +22,8 @@ import TouchEvents
 
 public enum DriverError: Error, CustomStringConvertible {
     case accessibilityDenied
+    /// macOS refused to open the pad.
+    case inputMonitoringDenied
     /// No digitizer found. Restated here rather than passed through as
     /// `SessionError` so a front end can report it without importing HIDCore.
     case deviceNotFound
@@ -27,6 +35,9 @@ public enum DriverError: Error, CustomStringConvertible {
         switch self {
         case .accessibilityDenied:
             return "Accessibility permission is required to post events"
+        case .inputMonitoringDenied:
+            return "Input Monitoring permission is required to read the pad — "
+                + "System Settings ▸ Privacy & Security ▸ Input Monitoring"
         case .deviceNotFound:
             return SessionError.noDigitizer.description
         case .alreadyRunning(let pid):
@@ -97,7 +108,7 @@ public final class TouchDriver {
     /// report: the frame handler has a 6.5 ms budget and publishes ~154 times a
     /// second, while nothing watching it needs more than 60. Writing a struct
     /// costs the handler nothing and cannot drag it into the watcher's work.
-    public struct Motion {
+    public struct Motion: Sendable {
         public var speed = 0.0
         public var pixelsPerMillimetre = 0.0
         public var contacts = 0
@@ -108,7 +119,12 @@ public final class TouchDriver {
         public init() {}
     }
 
-    public private(set) var motion = Motion()
+    /// Readable from any thread.
+    public private(set) var motion: Motion {
+        get { latestMotion.withLock { $0 } }
+        set { latestMotion.withLock { $0 = newValue } }
+    }
+    private let latestMotion = OSAllocatedUnfairLock(initialState: Motion())
 
     /// Monotonic seconds since boot. Only differences are meaningful.
     public static var now: Double {
@@ -256,7 +272,11 @@ public final class TouchDriver {
             log("pad back — \(session.device.info.summary)")
         }
 
-        try session.open()
+        do {
+            try session.open()
+        } catch HIDError.openFailed(kIOReturnNotPermitted) {
+            throw DriverError.inputMonitoringDenied
+        }
         do {
             try session.enableMultitouch(log: { [weak self] in self?.log($0) })
         } catch {
@@ -310,6 +330,11 @@ public final class TouchDriver {
         pointerSynthesizer.stopWatchingButtons()
         session?.restoreMouseMode(log: { [weak self] in self?.log($0) })
         session?.stop()
+        session = nil
+        // The driver can be started again, and must not carry a half-finished
+        // gesture into that run.
+        pointerSynthesizer.resync()
+        pointerRecognizer.reset()
         motion = Motion()
         // Assigned, not `setLink`: a deliberate teardown is not a link event,
         // and firing one here made Ctrl-C report the pad as disconnected.
@@ -363,7 +388,7 @@ public final class TouchDriver {
         // Common modes, for the same reason the HID source uses them: a probe
         // that only fires in the default mode stalls for as long as a menu is
         // open or a slider is held in the tuning app.
-        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.current.add(timer, forMode: .common)
         watchdog = timer
     }
 

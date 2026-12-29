@@ -49,6 +49,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key>               <string>${BUILD_NUMBER}</string>
     <key>TTBuildDate</key>                   <string>${BUILD_DATE}</string>
     <key>LSMinimumSystemVersion</key>        <string>13.0</string>
+    <!-- Lives in the menu bar; a Dock icon appears only with a window open. -->
+    <key>LSUIElement</key>                   <true/>
     <key>NSHighResolutionCapable</key>       <true/>
     <key>LSApplicationCategoryType</key>     <string>public.app-category.utilities</string>
     <!-- Shown in the Input Monitoring prompt. The app reads the trackpad
@@ -92,10 +94,10 @@ echo "  open '${APP}'                     launch it now"
 echo "  cp -R '${APP}' /Applications/     to keep it"
 echo
 cat <<'NOTES'
-The trackpad works for as long as the app is open; quitting it puts the pad
-back in mouse mode.
+Kneepad lives in the menu bar. The trackpad works while it is running, with or
+without a window open; quitting it puts the pad back in mouse mode.
 
-FIRST RUN — it needs two permissions, in System Settings ▸ Privacy & Security:
+FIRST RUN — it needs two permissions, and opens a window to set them up:
 
   • Input Monitoring   to read the pad     (relaunch the app after granting)
   • Accessibility      to move the cursor  (takes effect immediately)

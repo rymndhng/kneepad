@@ -1,21 +1,16 @@
 import AppKit
 import TouchDriver
 import TouchEvents
-import os
 
 // Kneepad — the trackpad driver and its tuning panel, in one app.
 //
-// The driver runs for as long as this app is open: launching it makes the pad
-// work, quitting it puts the pad back in mouse mode. Shipping the panel apart
-// from the driver meant every session started by remembering to launch a
-// second thing in a terminal, and every permission problem had to be diagnosed
-// twice, against two binaries with separate TCC grants.
+// The driver runs for as long as the app is open: launching it makes the pad
+// work, quitting it puts the pad back in mouse mode. Windows do not matter to
+// it. `AppDelegate` owns the app, `PadController` the driver, and this file
+// the tuning panel.
 //
-// So the loop is now: open the app, move a slider, move your finger, feel the
-// difference. Settings still go to
-// ~/Library/Application Support/kneepad/tuning.json, so a headless
-// `touchd` LaunchAgent picks up the same values — but they are applied to the
-// in-process driver directly, without waiting on a file watcher.
+// Settings go to ~/Library/Application Support/kneepad/tuning.json, but are
+// applied to the in-process driver directly, without waiting on a file.
 //
 // AppKit rather than SwiftUI because this toolchain has no macro plugins, so
 // @State does not resolve — the same gap that rules out XCTest here.
@@ -445,6 +440,7 @@ final class SliderRow: NSStackView {
         slider.target = self
         slider.action = #selector(changed)
         slider.isContinuous = true
+        slider.setAccessibilityLabel(title)
 
         let caption = NSTextField(wrappingLabelWithString: help)
         caption.font = .systemFont(ofSize: 10)
@@ -612,14 +608,18 @@ final class FlippedClipView: NSClipView {
 // MARK: - Window
 
 final class TunerController: NSObject, NSWindowDelegate {
-    private var tuning = Tuning.load() ?? Tuning()
+    private let pad: PadController
+    private var tuning: Tuning
+    var onClose: (() -> Void)?
     private let curve = CurveView()
     private let status = NSTextField(labelWithString: "")
     private let driverStatus = NSTextField(labelWithString: "")
     private let readout = LiveReadout()
     let window: NSWindow
 
-    override init() {
+    init(pad: PadController) {
+        self.pad = pad
+        tuning = pad.tuning
         // Tall enough that neither tab scrolls. The Pointer tab measures 612pt
         // of controls and the tab bar and footer take about 78 more, so 730 leaves
         // a little slack past the point where the scrollers stop — clamped to the
@@ -640,6 +640,8 @@ final class TunerController: NSObject, NSWindowDelegate {
             window.title += " — built \(formatted)"
         }
         window.delegate = self
+        // Closing hides the panel; the same window comes back.
+        window.isReleasedWhenClosed = false
         window.center()
 
         // Two tabs. Pointer motion is what gets tuned repeatedly, in a tight
@@ -767,8 +769,6 @@ final class TunerController: NSObject, NSWindowDelegate {
             return scroll
         }
 
-        startMotionPolling(hz: activePollHz)
-
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
         status.stringValue = "Changes apply as you move a slider"
@@ -887,176 +887,18 @@ final class TunerController: NSObject, NSWindowDelegate {
         refreshDisplay()
         installReleaseMonitor()
         installActivationObservers()
-        startDriver()
+        pad.observe { [weak self] in self?.refreshDriverStatus() }
+        refreshDriverStatus()
     }
 
-    // MARK: - The embedded driver
-
-    /// The driver's own transcript and per-report diagnostics. Console rather
-    /// than the window: neither belongs in a one-line footer.
-    static let log = Logger(subsystem: "dev.rymndhng.teach-touch", category: "driver")
-
-    private var driver: TouchDriver?
-    private var retryTimer: Timer?
-    private var promptedForAccessibility = false
-
-    /// Start driving the trackpad, or explain why we cannot.
-    ///
-    /// Failures here are all recoverable by the user — plug the board in,
-    /// grant a permission, quit the other copy — so nothing is fatal and a
-    /// retry timer keeps trying quietly rather than making them relaunch.
-    private func startDriver() {
-        guard driver == nil else { return }
-
-        var options = TouchDriver.Options()
-        tuning.apply(to: &options.pointer)
-        tuning.apply(to: &options.scroll)
-        options.tapEnabled = tuning.tapEnabled
-
-        let driver = TouchDriver(options: options)
-        tuning.apply(to: driver.pointerRecognizer)
-        // Not NSLog. Its arguments are private data to the unified log, so
-        // every line landed as `(Foundation) <private>` and the message text
-        // reached nowhere at all — the driver's startup transcript could not be
-        // found on disk while chasing the drag bug, which is a bad way to
-        // discover that your only diagnostics are write-only. `.public` is
-        // deliberate: none of this is user content.
-        //
-        //   log stream --predicate 'subsystem == "dev.rymndhng.teach-touch"'
-        driver.onLog = { TunerController.log.notice("\($0, privacy: .public)") }
-        driver.onForeignReport = { [weak self] reportID in
-            self?.show("Device fell back to mouse mode (report \(reportID))", .systemOrange)
-        }
-        // The driver reattaches itself now — over sleep, a replug, or the pad
-        // resetting to mouse mode. This is only so the footer says where it is,
-        // instead of reading "Trackpad live" at a pad that is unplugged.
-        driver.onLinkChange = { [weak self] link in
-            switch link {
-            case .live:
-                self?.show("Trackpad live", .systemGreen)
-            case .mouseMode:
-                self?.show("Trackpad reset to mouse mode — retrying", .systemOrange)
-            case .lost:
-                self?.show("Trackpad disconnected — waiting for it",
-                           .secondaryLabelColor)
-            }
-        }
-
-        do {
-            try driver.start()
-            self.driver = driver
-            retryTimer?.invalidate()
-            retryTimer = nil
-            show("Trackpad live", .systemGreen)
-            startHealthReporting()
-        } catch DriverError.accessibilityDenied {
-            // Without this, CGEventPost silently does nothing — no error, no
-            // events. The grant lands on a running process, so once it is
-            // given the retry below picks it up without a relaunch.
-            show("Needs Accessibility — System Settings ▸ Privacy & Security", .systemRed)
-            if !promptedForAccessibility {
-                promptedForAccessibility = true
-                _ = ScrollSynthesizer.hasAccessibilityPermission(prompt: true)
-            }
-            scheduleRetry()
-        } catch DriverError.deviceNotFound {
-            show("Trackpad not found — is the board plugged in?", .secondaryLabelColor)
-            scheduleRetry()
-        } catch DriverError.alreadyRunning {
-            // Almost always the LaunchAgent. Leave the pad to it — the panel
-            // still tunes it through the file, which is what it did before it
-            // grew a driver — and pick it up if that copy is quit.
-            show("Another touchd is running — tuning that one", .systemOrange)
-            scheduleRetry()
-        } catch {
-            // Most often Input Monitoring, which unlike Accessibility is only
-            // consulted when the device is opened, and only takes effect for
-            // this app once it is relaunched.
-            show("Could not open the trackpad: \(error)", .systemRed)
-            TunerController.log.error("driver failed to start: \("\(error)", privacy: .public)")
-            scheduleRetry()
-        }
+    func show() {
+        window.makeKeyAndOrderFront(nil)
+        updatePolling()
     }
 
-    /// Keep trying, slowly. Covers plugging the board in, granting a
-    /// permission, or quitting the other driver, all without a relaunch.
-    private func scheduleRetry() {
-        guard retryTimer == nil else { return }
-        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            self?.startDriver()
-        }
-        // Common modes: a retry that only fires in the default mode stalls for
-        // as long as a menu is open or a slider is held.
-        RunLoop.main.add(timer, forMode: .common)
-        retryTimer = timer
-    }
-
-    private var healthTimer: Timer?
-    private var worstGap = 0.0
-    private var worstGapAt = Date.distantPast
-    private var worstHandler = 0.0
-    private var worstHandlerAt = Date.distantPast
-
-    /// Report the frame rate the driver is actually seeing, once a second.
-    ///
-    /// Worth a permanent line in a panel about feel: "scrolling lags" has two
-    /// completely different causes — frames not arriving, or us not keeping up
-    /// with them — and they are indistinguishable by hand.
-    private func startHealthReporting() {
-        guard healthTimer == nil else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            // Only while attached: `health` keeps a couple of seconds of
-            // frames, so straight after a disconnect it would still read fine
-            // and paint "Trackpad live" over the footer that just said the pad
-            // is gone.
-            guard let self, driver?.link == .live,
-                  let health = driver?.health() else { return }
-
-            // Hold the worst reading for half a minute. The lag being chased
-            // happens while this window is behind something else, so a value
-            // that only survives 1.5 seconds is gone before it can be read.
-            let now = Date()
-            if health.worstGapMs > worstGap || now.timeIntervalSince(worstGapAt) > 30 {
-                worstGap = health.worstGapMs
-                worstGapAt = now
-            }
-            if health.worstHandlerMs > worstHandler
-                || now.timeIntervalSince(worstHandlerAt) > 30 {
-                worstHandler = health.worstHandlerMs
-                worstHandlerAt = now
-            }
-
-            let rate = String(format: "%.0f Hz", health.reportRateHz)
-            let budget = 1000 / max(health.reportRateHz, 1)
-            if worstGap > 3 * budget {
-                show(String(format: "Trackpad live · %@ · frames late by %.0f ms",
-                            rate, worstGap), .systemOrange)
-            } else if worstHandler > budget / 2 {
-                show(String(format: "Trackpad live · %@ · handler %.1f ms",
-                            rate, worstHandler), .systemOrange)
-            } else {
-                show("Trackpad live · \(rate)", .systemGreen)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        healthTimer = timer
-    }
-
-    /// Put the pad back in mouse mode. Skipping this leaves it in multitouch
-    /// with nothing decoding it, which means no cursor at all.
-    func stopDriver() {
-        retryTimer?.invalidate()
-        retryTimer = nil
-        healthTimer?.invalidate()
-        healthTimer = nil
-        driver?.stop()
-        driver = nil
-    }
-
-    private func show(_ message: String, _ color: NSColor) {
-        guard driverStatus.stringValue != message else { return }
-        driverStatus.stringValue = message
-        driverStatus.textColor = color
+    private func refreshDriverStatus() {
+        driverStatus.stringValue = pad.statusText
+        driverStatus.textColor = pad.statusColor
     }
 
     private var idleWrite: Timer?
@@ -1092,7 +934,7 @@ final class TunerController: NSObject, NSWindowDelegate {
         // the watcher with values passed through on the way to the intended
         // one — does not apply in process, so the feel changes under your
         // finger while you drag.
-        driver?.apply(tuning)
+        pad.apply(tuning)
         idleWrite?.invalidate()
         guard save else {
             pending = true
@@ -1142,7 +984,7 @@ final class TunerController: NSObject, NSWindowDelegate {
     private func pollMotion() {
         // `at` going stale covers the driver not running yet, or having stopped
         // — the last sample would otherwise read as a finger frozen mid-swipe.
-        let motion = driver?.motion ?? TouchDriver.Motion()
+        let motion = pad.motion
         guard motion.at > 0, TouchDriver.now - motion.at < 0.4 else {
             setLiveSpeed(nil)
             if !curve.trail.isEmpty { curve.trail.removeAll(); curve.needsDisplay = true }
@@ -1190,7 +1032,7 @@ final class TunerController: NSObject, NSWindowDelegate {
     ///
     /// Three tiers, because there are three genuinely different situations:
     ///
-    /// - **Nobody can see it** — minimised, or a window completely covered
+    /// - **Nobody can see it** — closed, minimised, or a window completely covered
     ///   while this app is still frontmost. Nothing to draw, so draw nothing.
     /// - **Visible, but another app has focus.** The panel sitting in plain
     ///   sight beside the app you are working in: still readable, so the plot
@@ -1211,7 +1053,7 @@ final class TunerController: NSObject, NSWindowDelegate {
     /// Only ever display work. The driver keeps running flat out in every tier,
     /// because the point of the app is that the trackpad works while it is open.
     private var wantedPollHz: Double? {
-        guard !window.isMiniaturized,
+        guard window.isVisible, !window.isMiniaturized,
               window.occlusionState.contains(.visible) else { return nil }
         return NSApp.isActive ? activePollHz : inactivePollHz
     }
@@ -1265,7 +1107,11 @@ final class TunerController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.terminate(nil)
+        // A drag released outside the panel, or an edit made just now.
+        if pending { write() }
+        // The window is still visible at this point.
+        DispatchQueue.main.async { [weak self] in self?.updatePolling() }
+        onClose?()
     }
 }
 
@@ -1335,49 +1181,11 @@ func makeMainMenu() -> NSMenu {
     return mainMenu
 }
 
-/// Owns shutdown. The driver leaves the pad in multitouch mode while it runs,
-/// and nothing else on the system decodes that, so failing to restore mouse
-/// mode on the way out costs the user their cursor until they re-run something.
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let controller = TunerController()
-    private var signalSources: [DispatchSourceSignal] = []
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // AppKit terminates on SIGTERM without running applicationWillTerminate,
-        // so `pkill`, a logout, or anything else being tidy would leave the pad
-        // in multitouch mode with nothing decoding it — no cursor. SIGINT is
-        // for running the app straight from a terminal with `swift run tuner`.
-        for number in [SIGTERM, SIGINT] {
-            signal(number, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler { [weak self] in
-                self?.controller.stopDriver()
-                exit(0)
-            }
-            source.resume()
-            signalSources.append(source)
-        }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        controller.stopDriver()
-    }
-
-    /// Reopening from the Dock brings the panel back rather than doing nothing.
-    func applicationShouldHandleReopen(_ sender: NSApplication,
-                                       hasVisibleWindows: Bool) -> Bool {
-        controller.window.makeKeyAndOrderFront(nil)
-        return true
-    }
-}
-
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.mainMenu = makeMainMenu()
 // Names the menu AppKit adds its own window list to.
 app.windowsMenu = app.mainMenu?.item(withTitle: "Window")?.submenu
 let delegate = AppDelegate()
 app.delegate = delegate
-delegate.controller.window.makeKeyAndOrderFront(nil)
-app.activate(ignoringOtherApps: true)
 app.run()
